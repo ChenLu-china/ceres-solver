@@ -48,6 +48,7 @@
 #include "ceres/detect_structure.h"
 #include "ceres/internal/eigen.h"
 #include "ceres/linear_solver.h"
+#include "ceres/preproc_profile.h"
 #include "ceres/sparse_cholesky.h"
 #include "ceres/triplet_sparse_matrix.h"
 #include "ceres/types.h"
@@ -136,21 +137,36 @@ LinearSolver::Summary SchurComplementSolver::SolveImpl(
   std::fill(x, x + A->num_cols(), 0.0);
   event_logger.AddEvent("Setup");
 
-  eliminator_->Eliminate(BlockSparseMatrixData(*A),
-                         b,
-                         per_solve_options.D,
-                         lhs_.get(),
-                         rhs_.data());
+  // Ceres reports the linear solver as one number. Forming the Schur
+  // complement, factorising it and back-substituting have completely different
+  // cost models (the first two scale with the e-blocks and the reduced
+  // dimension respectively), so they are timed apart.
+  {
+    PreprocScope scope(kStageSchurEliminate);
+    eliminator_->Eliminate(BlockSparseMatrixData(*A),
+                           b,
+                           per_solve_options.D,
+                           lhs_.get(),
+                           rhs_.data());
+  }
   event_logger.AddEvent("Eliminate");
 
   double* reduced_solution = x + A->num_cols() - lhs_->num_cols();
-  const LinearSolver::Summary summary =
-      SolveReducedLinearSystem(per_solve_options, reduced_solution);
+  if (PreprocProfileEnabled()) {
+    PreprocProfileNoteReducedDim(lhs_->num_cols());
+  }
+  LinearSolver::Summary summary;
+  {
+    PreprocScope scope(kStageSchurReducedSolve);
+    summary = SolveReducedLinearSystem(per_solve_options, reduced_solution);
+  }
   event_logger.AddEvent("ReducedSolve");
 
   if (summary.termination_type == LinearSolverTerminationType::SUCCESS) {
+    PreprocScope scope(kStageSchurBackSubstitute);
     eliminator_->BackSubstitute(
         BlockSparseMatrixData(*A), b, per_solve_options.D, reduced_solution, x);
+    scope.Stop();
     event_logger.AddEvent("BackSubstitute");
   }
 

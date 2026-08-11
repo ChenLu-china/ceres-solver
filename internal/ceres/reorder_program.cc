@@ -44,6 +44,7 @@
 #include "ceres/ordered_groups.h"
 #include "ceres/parameter_block.h"
 #include "ceres/parameter_block_ordering.h"
+#include "ceres/preproc_profile.h"
 #include "ceres/problem_impl.h"
 #include "ceres/program.h"
 #include "ceres/residual_block.h"
@@ -467,8 +468,10 @@ bool ReorderProgramForSchurTypeLinearSolver(
     // this means that the user wishes for Ceres to identify the
     // e_blocks, which we do by computing a maximal independent set.
     std::vector<ParameterBlock*> schur_ordering;
+    PreprocScope schur_ordering_scope(kStageSchurOrdering);
     const int size_of_first_elimination_group =
         ComputeStableSchurOrdering(*program, &schur_ordering);
+    schur_ordering_scope.Stop();
 
     CHECK_EQ(schur_ordering.size(), program->NumParameterBlocks())
         << "Congratulations, you found a Ceres bug! Please report this error "

@@ -30,6 +30,10 @@
 
 #include "ceres/trust_region_preprocessor.h"
 
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -41,6 +45,7 @@
 #include "ceres/minimizer.h"
 #include "ceres/parameter_block.h"
 #include "ceres/preconditioner.h"
+#include "ceres/preproc_profile.h"
 #include "ceres/preprocessor.h"
 #include "ceres/problem_impl.h"
 #include "ceres/program.h"
@@ -50,6 +55,114 @@
 #include "ceres/wall_time.h"
 
 namespace ceres::internal {
+
+namespace {
+struct PreprocProfileState {
+  bool enabled = false;
+  // The main-path solve runs on the back-end thread while matchToMap's
+  // pose-only solve runs on the estimator thread, so these are written
+  // concurrently. Nanoseconds in an atomic integer rather than a double, so the
+  // accumulation is both race-free and lock-free on every supported compiler.
+  std::atomic<uint64_t> ns[kNumPreprocStages] = {};
+  std::atomic<uint64_t> n[kNumPreprocStages] = {};
+  std::atomic<uint64_t> calls{0};
+  std::atomic<uint64_t> reducedDimSum{0};
+  std::atomic<uint64_t> reducedDimN{0};
+
+  PreprocProfileState() {
+    const char* e = std::getenv("CERES_PREPROC_PROFILE");
+    enabled = e != nullptr && e[0] == '1';
+  }
+  ~PreprocProfileState() {
+    if (!enabled) return;
+    static const char* kNames[kNumPreprocStages] = {
+        "IsProgramValid",
+        "CreateReducedProgram",
+        "  \\_ ComputeStableSchurOrdering",
+        "  \\_ ReorderProgram (self)",
+        "SetupLinearSolver",
+        "SetupEvaluator",
+        "SetupInnerIterationMinimizer",
+        "SetupMinimizerOptions",
+        "SchurEliminate",
+        "SchurReducedSolve (dense Cholesky)",
+        "SchurBackSubstitute"};
+
+    double ms[kNumPreprocStages];
+    for (int i = 0; i < kNumPreprocStages; ++i) {
+      ms[i] = 1e-6 * double(ns[i].load(std::memory_order_relaxed));
+    }
+
+    // The scopes nest: SetupLinearSolver contains ReorderProgram, which
+    // contains the Schur ordering. Report each level net of its children so
+    // the column sums to the real preprocessor cost.
+    double net[kNumPreprocStages];
+    for (int i = 0; i < kNumPreprocStages; ++i) net[i] = ms[i];
+    net[kStageReorderRest] -= ms[kStageSchurOrdering];
+    net[kStageLinearSolverRest] -= ms[kStageReorderRest];
+
+    const long nCalls = long(calls.load(std::memory_order_relaxed));
+    double total = 0;
+    for (int i = 0; i < kFirstSolverStage; ++i) total += net[i];
+    std::fprintf(stderr,
+                 "\n[ceres preproc] %ld 次 Preprocess, 合计 %.1f ms "
+                 "(%.3f ms/次)\n",
+                 nCalls,
+                 total,
+                 nCalls > 0 ? total / nCalls : 0.0);
+    for (int i = 0; i < kFirstSolverStage; ++i) {
+      std::fprintf(stderr,
+                   "  %-36s %8.1f ms  %5.1f%%  (%.4f ms/次)\n",
+                   kNames[i],
+                   net[i],
+                   total > 0 ? 100.0 * net[i] / total : 0.0,
+                   nCalls > 0 ? net[i] / nCalls : 0.0);
+    }
+
+    // Linear solver: per minimizer iteration, so it gets its own denominator.
+    double linTotal = 0;
+    for (int i = kFirstSolverStage; i < kNumPreprocStages; ++i) linTotal += net[i];
+    const uint64_t dimN = reducedDimN.load(std::memory_order_relaxed);
+    std::fprintf(stderr,
+                 "[ceres schur]   DENSE_SCHUR 线性求解合计 %.1f ms;"
+                 " 归约系统平均 %.1f 维(%llu 次)\n",
+                 linTotal,
+                 dimN > 0 ? double(reducedDimSum.load(std::memory_order_relaxed)) /
+                                double(dimN)
+                          : 0.0,
+                 (unsigned long long)dimN);
+    for (int i = kFirstSolverStage; i < kNumPreprocStages; ++i) {
+      const long ni = long(n[i].load(std::memory_order_relaxed));
+      std::fprintf(stderr,
+                   "  %-36s %8.1f ms  %5.1f%%  (%.4f ms/次 × %ld 次)\n",
+                   kNames[i],
+                   net[i],
+                   linTotal > 0 ? 100.0 * net[i] / linTotal : 0.0,
+                   ni > 0 ? net[i] / ni : 0.0,
+                   ni);
+    }
+  }
+};
+
+PreprocProfileState& ProfileState() {
+  static PreprocProfileState state;
+  return state;
+}
+}  // namespace
+
+bool PreprocProfileEnabled() { return ProfileState().enabled; }
+
+void PreprocProfileAdd(PreprocStage stage, double ms) {
+  PreprocProfileState& s = ProfileState();
+  s.ns[stage].fetch_add(uint64_t(ms * 1e6), std::memory_order_relaxed);
+  s.n[stage].fetch_add(1, std::memory_order_relaxed);
+}
+
+void PreprocProfileNoteReducedDim(int rows) {
+  PreprocProfileState& s = ProfileState();
+  s.reducedDimSum.fetch_add(uint64_t(rows), std::memory_order_relaxed);
+  s.reducedDimN.fetch_add(1, std::memory_order_relaxed);
+}
 
 namespace {
 
@@ -188,8 +301,11 @@ bool SetupLinearSolver(PreprocessedProblem* pp) {
 
   // Reorder the program to reduce fill in and improve cache coherency
   // of the Jacobian.
-  if (!ReorderProgram(pp)) {
-    return false;
+  {
+    PreprocScope s(kStageReorderRest);
+    if (!ReorderProgram(pp)) {
+      return false;
+    }
   }
 
   // Configure the linear solver.
@@ -380,12 +496,19 @@ bool TrustRegionPreprocessor::Preprocess(const Solver::Options& options,
 
   pp->problem = problem;
   Program* program = problem->mutable_program();
-  if (!IsProgramValid(*program, &pp->error)) {
-    return false;
+  ProfileState().calls++;
+  {
+    PreprocScope s(kStageProgramValid);
+    if (!IsProgramValid(*program, &pp->error)) {
+      return false;
+    }
   }
 
-  pp->reduced_program = program->CreateReducedProgram(
-      &pp->removed_parameter_blocks, &pp->fixed_cost, &pp->error);
+  {
+    PreprocScope s(kStageCreateReducedProgram);
+    pp->reduced_program = program->CreateReducedProgram(
+        &pp->removed_parameter_blocks, &pp->fixed_cost, &pp->error);
+  }
 
   if (pp->reduced_program.get() == nullptr) {
     return false;
@@ -397,11 +520,20 @@ bool TrustRegionPreprocessor::Preprocess(const Solver::Options& options,
     return true;
   }
 
-  if (!SetupLinearSolver(pp) || !SetupEvaluator(pp) ||
-      !SetupInnerIterationMinimizer(pp)) {
-    return false;
+  {
+    PreprocScope s(kStageLinearSolverRest);
+    if (!SetupLinearSolver(pp)) return false;
+  }
+  {
+    PreprocScope s(kStageEvaluator);
+    if (!SetupEvaluator(pp)) return false;
+  }
+  {
+    PreprocScope s(kStageInnerIteration);
+    if (!SetupInnerIterationMinimizer(pp)) return false;
   }
 
+  PreprocScope s(kStageMinimizerOptions);
   return SetupMinimizerOptions(pp);
 }
 
